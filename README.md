@@ -7,9 +7,12 @@ Dead simple MCP (Model Context Protocol) server for Toggl time tracking. Control
 ## Features
 
 - ⏱️ Start/stop timers
+- 📝 Create completed time entries (log past work)
+- ✏️ Update existing time entries
 - 📊 View current timer
 - 📈 Get today's time entries
-- 🗂️ List projects
+- 📅 Weekly summaries with daily/project breakdowns
+- 🗂️ List projects (with fuzzy matching)
 - 🗑️ Delete time entries
 
 ## Installation
@@ -53,6 +56,9 @@ Once configured, you can use natural language to control Toggl:
 - "Stop the current timer"
 - "What am I currently tracking?"
 - "Show me today's time entries"
+- "Log 2 hours on the API project from 9am to 11am today"
+- "I had a 30 minute call with the client at 2pm — log it"
+- "Show me this week's summary"
 - "List all my projects"
 
 ## Tools
@@ -90,6 +96,34 @@ Returns:
 
 ### `toggl_last_week`
 Convenience function to get last week's time tracking summary (equivalent to `toggl_weekly` with `week_offset: -1`).
+
+### `toggl_create`
+Create a completed time entry with specific start and stop times. Unlike `toggl_start`, this does not start a running timer — it creates a finished entry, useful for logging past work.
+- Parameters:
+  - `description` (required, string) — task description
+  - `start` (required, string) — start time as ISO 8601 (e.g. `2026-03-26T09:30:00+01:00`)
+  - `stop` (required, string) — stop time as ISO 8601
+  - `project_name` (optional, string) — fuzzy matched against existing projects
+  - `create_project` (optional, boolean) — create the project if no match found (default: false)
+  - `tags` (optional, string[]) — tags for the entry
+
+**Project matching** uses a multi-step approach:
+1. Exact match (case-insensitive)
+2. Substring match (project name contains search term or vice versa)
+3. Word-boundary match (individual words compared)
+4. If multiple matches, the most specific (shortest name) wins
+5. If `create_project: true` and no match, creates a new project
+
+### `toggl_update`
+Update an existing time entry. Only provided fields are changed.
+- Parameters:
+  - `entry_id` (required, number) — ID of the entry to update
+  - `description` (optional, string) — new description
+  - `project_name` (optional, string) — new project (fuzzy matched)
+  - `create_project` (optional, boolean) — create the project if no match found
+  - `start` (optional, string) — new start time (ISO 8601)
+  - `stop` (optional, string) — new stop time (ISO 8601)
+  - `tags` (optional, string[]) — new tags
 
 ## Development
 

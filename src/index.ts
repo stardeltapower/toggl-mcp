@@ -106,6 +106,118 @@ class TogglClient {
     return { success: true, message: `Deleted entry ${entryId}` };
   }
 
+  async createProject(name: string): Promise<any> {
+    const workspaceId = await this.getWorkspaceId();
+    const response = await this.api.post(`/workspaces/${workspaceId}/projects`, {
+      name,
+      active: true,
+    });
+    return response.data;
+  }
+
+  async findProject(name: string, createIfMissing: boolean = false): Promise<{ id: number; name: string } | null> {
+    const projects = await this.getProjects();
+    const lowerName = name.toLowerCase();
+
+    // 1. Exact match (case-insensitive)
+    const exact = projects.find((p: any) => p.name.toLowerCase() === lowerName);
+    if (exact) return { id: exact.id, name: exact.name };
+
+    // 2. Fuzzy match: check if any project name contains the search term or vice versa
+    const fuzzy = projects.filter((p: any) => {
+      const pLower = p.name.toLowerCase();
+      return pLower.includes(lowerName) || lowerName.includes(pLower);
+    });
+
+    if (fuzzy.length === 1) return { id: fuzzy[0].id, name: fuzzy[0].name };
+
+    // 3. Word-boundary matching: split both into words and check overlap
+    if (fuzzy.length === 0) {
+      const searchWords = lowerName.split(/[\s\-_]+/).filter(w => w.length > 1);
+      const wordMatch = projects.filter((p: any) => {
+        const pWords = p.name.toLowerCase().split(/[\s\-_]+/);
+        return searchWords.some((sw: string) => pWords.some((pw: string) => pw.includes(sw) || sw.includes(pw)));
+      });
+
+      if (wordMatch.length === 1) return { id: wordMatch[0].id, name: wordMatch[0].name };
+    }
+
+    // 4. Multiple fuzzy matches — return the best one (shortest name = most specific)
+    if (fuzzy.length > 1) {
+      const sorted = fuzzy.sort((a: any, b: any) => a.name.length - b.name.length);
+      return { id: sorted[0].id, name: sorted[0].name };
+    }
+
+    // 5. No match — create if requested
+    if (createIfMissing) {
+      const newProject = await this.createProject(name);
+      return { id: newProject.id, name: newProject.name };
+    }
+
+    return null;
+  }
+
+  async createEntry(description: string, start: string, stop: string, projectId?: number, tags?: string[]) {
+    const workspaceId = await this.getWorkspaceId();
+    const startDate = new Date(start);
+    const stopDate = new Date(stop);
+    const duration = Math.floor((stopDate.getTime() - startDate.getTime()) / 1000);
+
+    if (duration <= 0) {
+      throw new Error("Stop time must be after start time");
+    }
+
+    const data: any = {
+      created_with: "toggl-mcp",
+      description,
+      workspace_id: workspaceId,
+      start: startDate.toISOString(),
+      stop: stopDate.toISOString(),
+      duration,
+    };
+    if (projectId) data.project_id = projectId;
+    if (tags && tags.length > 0) data.tags = tags;
+
+    const response = await this.api.post(`/workspaces/${workspaceId}/time_entries`, data);
+    return response.data;
+  }
+
+  async updateEntry(entryId: number, updates: {
+    description?: string;
+    project_id?: number;
+    start?: string;
+    stop?: string;
+    tags?: string[];
+  }) {
+    const workspaceId = await this.getWorkspaceId();
+    const data: any = {};
+
+    if (updates.description !== undefined) data.description = updates.description;
+    if (updates.project_id !== undefined) data.project_id = updates.project_id;
+    if (updates.tags !== undefined) data.tags = updates.tags;
+
+    if (updates.start && updates.stop) {
+      data.start = new Date(updates.start).toISOString();
+      data.stop = new Date(updates.stop).toISOString();
+      data.duration = Math.floor(
+        (new Date(updates.stop).getTime() - new Date(updates.start).getTime()) / 1000
+      );
+    } else if (updates.start || updates.stop) {
+      // If only one time is provided, we need the other from the existing entry
+      const existing = await this.api.get(`/me/time_entries/${entryId}`);
+      const existingStart = updates.start || existing.data.start;
+      const existingStop = updates.stop || existing.data.stop;
+      data.start = new Date(existingStart).toISOString();
+      data.stop = new Date(existingStop).toISOString();
+      data.duration = Math.floor(
+        (new Date(existingStop).getTime() - new Date(existingStart).getTime()) / 1000
+      );
+    }
+
+    const response = await this.api.put(`/workspaces/${workspaceId}/time_entries/${entryId}`, data);
+    return response.data;
+  }
+
   async getEntriesForDateRange(startDate: Date, endDate: Date) {
     const response = await this.api.get("/me/time_entries", {
       params: {
@@ -188,6 +300,25 @@ const StartTimerSchema = z.object({
 
 const DeleteEntrySchema = z.object({
   entry_id: z.number().describe("ID of the time entry to delete"),
+});
+
+const CreateEntrySchema = z.object({
+  description: z.string().describe("Description of the task"),
+  start: z.string().describe("Start time as ISO 8601 string (e.g. '2026-03-26T08:30:00Z' or '2026-03-26T09:30:00+01:00')"),
+  stop: z.string().describe("Stop time as ISO 8601 string"),
+  project_name: z.string().optional().describe("Project name (fuzzy matched against existing projects)"),
+  create_project: z.boolean().optional().default(false).describe("Create the project if it doesn't exist"),
+  tags: z.array(z.string()).optional().describe("Optional tags"),
+});
+
+const UpdateEntrySchema = z.object({
+  entry_id: z.number().describe("ID of the time entry to update"),
+  description: z.string().optional().describe("New description"),
+  project_name: z.string().optional().describe("New project name (fuzzy matched)"),
+  create_project: z.boolean().optional().default(false).describe("Create the project if it doesn't exist"),
+  start: z.string().optional().describe("New start time (ISO 8601)"),
+  stop: z.string().optional().describe("New stop time (ISO 8601)"),
+  tags: z.array(z.string()).optional().describe("New tags"),
 });
 
 const WeeklyEntriesSchema = z.object({
@@ -292,6 +423,80 @@ async function main() {
           properties: {},
         },
       },
+      {
+        name: "toggl_create",
+        description: "Create a completed time entry with specific start and stop times. Unlike toggl_start, this does not start a running timer — it creates a finished entry for logging past work.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            description: {
+              type: "string",
+              description: "Description of the task",
+            },
+            start: {
+              type: "string",
+              description: "Start time as ISO 8601 string (e.g. '2026-03-26T08:30:00Z' or '2026-03-26T09:30:00+01:00')",
+            },
+            stop: {
+              type: "string",
+              description: "Stop time as ISO 8601 string",
+            },
+            project_name: {
+              type: "string",
+              description: "Project name — fuzzy matched against existing projects. Omit for no project.",
+            },
+            create_project: {
+              type: "boolean",
+              description: "If true, create the project when no match is found (default: false)",
+            },
+            tags: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional tags",
+            },
+          },
+          required: ["description", "start", "stop"],
+        },
+      },
+      {
+        name: "toggl_update",
+        description: "Update an existing time entry. Only provided fields are changed.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            entry_id: {
+              type: "number",
+              description: "ID of the time entry to update",
+            },
+            description: {
+              type: "string",
+              description: "New description",
+            },
+            project_name: {
+              type: "string",
+              description: "New project name (fuzzy matched)",
+            },
+            create_project: {
+              type: "boolean",
+              description: "If true, create the project when no match is found (default: false)",
+            },
+            start: {
+              type: "string",
+              description: "New start time (ISO 8601)",
+            },
+            stop: {
+              type: "string",
+              description: "New stop time (ISO 8601)",
+            },
+            tags: {
+              type: "array",
+              items: { type: "string" },
+              description: "New tags",
+            },
+          },
+          required: ["entry_id"],
+        },
+      },
     ],
   }));
 
@@ -304,22 +509,25 @@ async function main() {
           const { description, project_name } = StartTimerSchema.parse(args);
 
           let projectId: number | undefined;
+          let matchedName: string | undefined;
           if (project_name) {
-            const projects = await client.getProjects();
-            const project = projects.find(
-              (p: any) => p.name.toLowerCase() === project_name.toLowerCase()
-            );
-            projectId = project?.id;
+            const project = await client.findProject(project_name);
+            if (project) {
+              projectId = project.id;
+              matchedName = project.name;
+            }
           }
 
           const entry = await client.startTimer(description, projectId);
+          const projectInfo = matchedName
+            ? ` on project "${matchedName}"${matchedName !== project_name ? ` (matched from "${project_name}")` : ""}`
+            : project_name ? ` (project "${project_name}" not found)` : "";
+
           return {
             content: [
               {
                 type: "text",
-                text: `Started timer: "${description}"${
-                  project_name ? ` on project "${project_name}"` : ""
-                }\nEntry ID: ${entry.id}`,
+                text: `Started timer: "${description}"${projectInfo}\nEntry ID: ${entry.id}`,
               },
             ],
           };
@@ -604,6 +812,72 @@ async function main() {
                 text,
               },
             ],
+          };
+        }
+
+        case "toggl_create": {
+          const { description, start, stop, project_name, create_project, tags } = CreateEntrySchema.parse(args);
+
+          let projectId: number | undefined;
+          let projectInfo = "";
+          if (project_name) {
+            const project = await client.findProject(project_name, create_project);
+            if (project) {
+              projectId = project.id;
+              const created = create_project && project.name === project_name ? " (created)" : "";
+              const matched = project.name !== project_name ? ` (matched from "${project_name}")` : "";
+              projectInfo = `\nProject: ${project.name}${created}${matched}`;
+            } else {
+              const projects = await client.getProjects();
+              projectInfo = `\nProject: "${project_name}" not found. Available: ${projects.map((p: any) => p.name).join(", ")}`;
+            }
+          }
+
+          const entry = await client.createEntry(description, start, stop, projectId, tags);
+          const duration = Math.abs(entry.duration);
+          const h = Math.floor(duration / 3600);
+          const m = Math.floor((duration % 3600) / 60);
+
+          return {
+            content: [{
+              type: "text",
+              text: `Created entry: "${description}"${projectInfo}\nStart: ${entry.start}\nStop: ${entry.stop}\nDuration: ${h}h ${m}m\nEntry ID: ${entry.id}`,
+            }],
+          };
+        }
+
+        case "toggl_update": {
+          const { entry_id, description, project_name, create_project, start, stop, tags } = UpdateEntrySchema.parse(args);
+
+          const updates: any = {};
+          if (description !== undefined) updates.description = description;
+          if (start !== undefined) updates.start = start;
+          if (stop !== undefined) updates.stop = stop;
+          if (tags !== undefined) updates.tags = tags;
+
+          let projectInfo = "";
+          if (project_name) {
+            const project = await client.findProject(project_name, create_project);
+            if (project) {
+              updates.project_id = project.id;
+              projectInfo = ` | Project: ${project.name}`;
+            } else {
+              const projects = await client.getProjects();
+              return {
+                content: [{
+                  type: "text",
+                  text: `Project "${project_name}" not found. Available: ${projects.map((p: any) => p.name).join(", ")}`,
+                }],
+              };
+            }
+          }
+
+          const entry = await client.updateEntry(entry_id, updates);
+          return {
+            content: [{
+              type: "text",
+              text: `Updated entry ${entry_id}: "${entry.description}"${projectInfo}\nStart: ${entry.start}\nStop: ${entry.stop}`,
+            }],
           };
         }
 
